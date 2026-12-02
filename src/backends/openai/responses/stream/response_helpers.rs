@@ -44,6 +44,19 @@ pub(super) fn stream_response_tool_call(tool_call: ToolCall) -> StreamResponse {
     }
 }
 
+pub(super) fn stream_response_finish(finish_reason: String) -> StreamResponse {
+    StreamResponse {
+        choices: vec![StreamChoice {
+            delta: StreamDelta {
+                content: None,
+                tool_calls: None,
+            },
+            finish_reason: Some(finish_reason),
+        }],
+        usage: None,
+    }
+}
+
 pub(super) fn stream_response_usage(usage: Usage) -> StreamResponse {
     StreamResponse {
         choices: vec![StreamChoice {

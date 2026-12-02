@@ -8,18 +8,23 @@ use crate::chat::StreamChunk;
 use crate::error::LLMError;
 use crate::{FunctionCall, ToolCall};
 
-use super::events::{extract_payload, parse_event, ResponsesEvent, ToolState};
+use super::events::{extract_payload, parse_event, ResponsesEvent, StreamEnd, ToolState};
 use super::sse::SseEventBuffer;
 
 pub(crate) fn create_responses_stream_chunks(
     response: reqwest::Response,
 ) -> Pin<Box<dyn Stream<Item = Result<StreamChunk, LLMError>> + Send>> {
+    let end = StreamEnd::default();
+    let cut_off = end.clone();
     let stream = response
         .bytes_stream()
-        .scan(ResponsesStreamChunkParser::new(), |parser, chunk| {
+        .scan(ResponsesStreamChunkParser::new(end), |parser, chunk| {
             futures::future::ready(Some(parser.handle_chunk(chunk)))
         })
-        .flat_map(futures::stream::iter);
+        .flat_map(futures::stream::iter)
+        .chain(futures::stream::iter(
+            std::iter::from_fn(move || cut_off.missing().map(Err)).take(1),
+        ));
     Box::pin(stream)
 }
 
@@ -28,11 +33,13 @@ struct ResponsesStreamChunkParser {
     results: Vec<Result<StreamChunk, LLMError>>,
     tool_states: HashMap<String, ToolState>,
     saw_tool_call: bool,
+    end: StreamEnd,
 }
 
 impl ResponsesStreamChunkParser {
-    fn new() -> Self {
+    fn new(end: StreamEnd) -> Self {
         Self {
+            end,
             sse_buffer: SseEventBuffer::new(),
             results: Vec::new(),
             tool_states: HashMap::new(),
@@ -46,7 +53,10 @@ impl ResponsesStreamChunkParser {
     ) -> Vec<Result<StreamChunk, LLMError>> {
         match chunk {
             Ok(bytes) => self.handle_bytes(&bytes),
-            Err(err) => vec![Err(LLMError::HttpError(err.to_string()))],
+            Err(err) => {
+                self.end.reached();
+                vec![Err(LLMError::HttpError(err.to_string()))]
+            }
         }
     }
 
@@ -66,11 +76,22 @@ impl ResponsesStreamChunkParser {
         match parse_event(&payload) {
             Ok(Some(event)) => self.handle_event(event),
             Ok(None) => {}
-            Err(err) => self.results.push(Err(err)),
+            Err(err) => {
+                self.end.reached();
+                self.results.push(Err(err));
+            }
         }
     }
 
     fn handle_event(&mut self, event: ResponsesEvent) {
+        if matches!(
+            event,
+            ResponsesEvent::ResponseCompleted { .. }
+                | ResponsesEvent::ResponseIncomplete { .. }
+                | ResponsesEvent::ResponseFailed { .. }
+        ) {
+            self.end.reached();
+        }
         match event {
             ResponsesEvent::OutputTextDelta { delta } => {
                 self.results.push(Ok(StreamChunk::Text(delta)));
@@ -97,6 +118,16 @@ impl ResponsesStreamChunkParser {
             } => self.handle_item_done(item_id, output_index),
             ResponsesEvent::ResponseCompleted { .. } => {
                 self.handle_response_completed();
+            }
+            ResponsesEvent::ResponseIncomplete { stop_reason, .. } => {
+                self.flush_tool_states();
+                self.results.push(Ok(StreamChunk::Done { stop_reason }));
+            }
+            ResponsesEvent::ResponseFailed { message } => {
+                self.tool_states.clear();
+                self.results.push(Err(LLMError::ProviderError(format!(
+                    "Responses stream failed: {message}"
+                ))));
             }
         }
     }

@@ -56,6 +56,35 @@ async fn responses_stream_chunks_emits_tool_use_flow() {
     assert!(matches!(&results[3], StreamChunk::Done { stop_reason } if stop_reason == "tool_use"));
 }
 
+#[tokio::test]
+async fn responses_stream_chunks_fail_on_a_failed_response() {
+    let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n";
+    let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"The model failed\"}}}\n\n";
+    let chunks: Vec<Result<Bytes, reqwest::Error>> =
+        vec![Ok(Bytes::from(format!("{text}{failed}")))];
+    let results: Vec<_> = create_responses_stream_chunks(create_mock_response(chunks))
+        .collect()
+        .await;
+
+    assert_eq!(results.len(), 2);
+    assert!(matches!(&results[0], Ok(StreamChunk::Text(text)) if text == "Hel"));
+    assert!(results[1].is_err());
+}
+
+#[tokio::test]
+async fn responses_stream_chunks_end_an_incomplete_response_with_its_reason() {
+    let incomplete = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
+    let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(incomplete))];
+    let results: Vec<_> = create_responses_stream_chunks(create_mock_response(chunks))
+        .collect()
+        .await;
+
+    assert_eq!(results.len(), 1);
+    assert!(
+        matches!(&results[0], Ok(StreamChunk::Done { stop_reason }) if stop_reason == "max_tokens")
+    );
+}
+
 fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::Response {
     use http_body_util::StreamBody;
     use reqwest::Body;

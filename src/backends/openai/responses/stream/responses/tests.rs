@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::LLMError;
 use bytes::Bytes;
 use futures::stream::StreamExt;
 
@@ -56,6 +57,74 @@ async fn responses_stream_responses_normalizes_tool_calls() {
     assert_eq!(tool_calls[0].id, "call_1");
     assert_eq!(tool_calls[0].function.name, "get_weather");
     assert_eq!(tool_calls[0].function.arguments, "{\"city\":\"Paris\"}");
+}
+
+async fn collect(events: &[&str]) -> Vec<Result<crate::chat::StreamResponse, LLMError>> {
+    let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(events.concat()))];
+    create_responses_stream_responses(create_mock_response(chunks), false)
+        .collect()
+        .await
+}
+
+const TEXT_DELTA: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n";
+
+/// A failed response used to be dropped: its partial text then read as a
+/// whole answer.
+#[tokio::test]
+async fn a_failed_response_is_an_error_after_its_partial_text() {
+    let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"The model failed\"}}}\n\n";
+    let results = collect(&[TEXT_DELTA, failed]).await;
+
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok());
+    let error = results[1].as_ref().unwrap_err().to_string();
+    assert!(error.contains("server_error: The model failed"), "{error}");
+}
+
+#[tokio::test]
+async fn a_stream_error_event_is_an_error() {
+    let error_event =
+        "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}\n\n";
+    let results = collect(&[TEXT_DELTA, error_event]).await;
+
+    assert_eq!(results.len(), 2);
+    let error = results[1].as_ref().unwrap_err().to_string();
+    assert!(error.contains("rate_limit_exceeded: Slow down"), "{error}");
+}
+
+/// A spent output budget is not a failure: the text stands and the last
+/// choice says `length`.
+#[tokio::test]
+async fn an_incomplete_response_finishes_with_its_reason_and_usage() {
+    let incomplete = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+    let results = collect(&[TEXT_DELTA, incomplete]).await;
+
+    assert_eq!(results.len(), 3);
+    let finish = results[1].as_ref().unwrap();
+    assert_eq!(finish.choices[0].finish_reason.as_deref(), Some("length"));
+    assert!(results[2].as_ref().unwrap().usage.is_some());
+}
+
+/// A stream that stops with no terminal event was cut off.
+#[tokio::test]
+async fn a_stream_that_just_stops_is_an_error() {
+    let results = collect(&[TEXT_DELTA]).await;
+
+    assert_eq!(results.len(), 2);
+    let error = results[1].as_ref().unwrap_err().to_string();
+    assert!(
+        error.contains("ended before the response completed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_completed_stream_ends_without_an_error() {
+    let completed = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+    let results = collect(&[TEXT_DELTA, completed]).await;
+
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(Result::is_ok));
 }
 
 fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::Response {
