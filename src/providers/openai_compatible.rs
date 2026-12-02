@@ -238,6 +238,10 @@ pub struct OpenAIStreamDelta {
 /// This is a standardized structure used across all providers.
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]
 pub struct StreamToolCall {
+    /// Which call of the turn a fragment belongs to. Only a call's first
+    /// fragment carries its id; the later ones carry this alone.
+    #[serde(default)]
+    pub index: Option<usize>,
     /// The ID of the tool call.
     pub id: Option<String>,
     /// The type of the tool call (defaults to "function" if not provided).
@@ -1151,6 +1155,24 @@ pub fn chat_message_to_openai_message(chat_msg: ChatMessage) -> OpenAIChatMessag
 /// Creates a structured SSE stream that returns `StreamResponse` objects
 ///
 /// Buffer required to accumulate JSON payload lines that are split across multiple SSE chunks
+/// The id of the call a fragment belongs to: its own, remembered for its
+/// index, or else the one that index was opened with.
+fn call_id_of(
+    call_ids: &mut std::collections::HashMap<usize, String>,
+    index: Option<usize>,
+    id: Option<String>,
+) -> String {
+    match (index, id.filter(|id| !id.is_empty())) {
+        (Some(index), Some(id)) => {
+            call_ids.insert(index, id.clone());
+            id
+        }
+        (None, Some(id)) => id,
+        (Some(index), None) => call_ids.get(&index).cloned().unwrap_or_default(),
+        (None, None) => String::new(),
+    }
+}
+
 pub fn create_sse_stream(
     response: reqwest::Response,
     normalize_response: bool,
@@ -1158,6 +1180,8 @@ pub fn create_sse_stream(
     struct SSEStreamParser {
         event_buffer: String,
         tool_buffer: ToolCall,
+        /// The id each call index was opened with.
+        call_ids: std::collections::HashMap<usize, String>,
         usage: Option<Usage>,
         results: Vec<Result<StreamResponse, LLMError>>,
         normalize_response: bool,
@@ -1168,6 +1192,7 @@ pub fn create_sse_stream(
                 event_buffer: String::new(),
                 usage: None,
                 results: Vec::new(),
+                call_ids: std::collections::HashMap::new(),
                 tool_buffer: ToolCall {
                     id: String::new(),
                     call_type: "function".to_string(),
@@ -1240,12 +1265,16 @@ pub fn create_sse_stream(
                 for choice in &response.choices {
                     let content = choice.delta.content.clone();
                     // Map StreamToolCall (some fields are optional) to ToolCall
+                    // A `ToolCall` has no index, so every fragment is given
+                    // the id its index was opened with: a caller can then tell
+                    // the calls of a turn apart when their fragments interleave.
+                    let call_ids = &mut self.call_ids;
                     let tool_calls: Option<Vec<ToolCall>> =
                         choice.delta.tool_calls.clone().map(|calls| {
                             calls
                                 .into_iter()
                                 .map(|c| ToolCall {
-                                    id: c.id.unwrap_or_default(),
+                                    id: call_id_of(call_ids, c.index, c.id),
                                     call_type: c.call_type,
                                     function: FunctionCall {
                                         name: c.function.name.unwrap_or_default(),
@@ -1345,6 +1374,41 @@ mod tests {
             .body(body)
             .unwrap()
             .into()
+    }
+
+    /// Two calls open, then their arguments arrive apart: each fragment
+    /// carries the id of the call its index names, so neither call ends up
+    /// with the other's arguments.
+    #[tokio::test]
+    async fn create_sse_stream_names_the_call_of_every_fragment() {
+        let frame = |tool_calls: &str| {
+            format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{tool_calls}]}}}}]}}\n\n")
+        };
+        let body = [
+            frame(r#"{"index":0,"id":"call_a","type":"function","function":{"name":"first","arguments":""}}"#),
+            frame(r#"{"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":""}}"#),
+            frame(r#"{"index":0,"function":{"arguments":"{\"a\":1}"}}"#),
+            frame(r#"{"index":1,"function":{"arguments":"{\"b\":2}"}}"#),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let stream = create_sse_stream(split_response(body.as_bytes(), body.len()), false);
+        let calls: Vec<ToolCall> = stream
+            .filter_map(|r| async move { r.ok()?.choices.first()?.delta.tool_calls.clone() })
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+
+        let arguments_of = |id: &str| -> String {
+            calls
+                .iter()
+                .filter(|call| call.id == id)
+                .map(|call| call.function.arguments.as_str())
+                .collect()
+        };
+        assert_eq!(calls.len(), 4);
+        assert_eq!(arguments_of("call_a"), "{\"a\":1}");
+        assert_eq!(arguments_of("call_b"), "{\"b\":2}");
     }
 
     /// A network read may end anywhere in an SSE line, even inside `data: `;
