@@ -238,10 +238,6 @@ pub struct OpenAIStreamDelta {
 /// This is a standardized structure used across all providers.
 #[derive(Debug, Deserialize, Serialize, Clone, Eq, PartialEq)]
 pub struct StreamToolCall {
-    /// Which call of the turn a fragment belongs to. Only a call's first
-    /// fragment carries its id; the later ones carry this alone.
-    #[serde(default)]
-    pub index: Option<usize>,
     /// The ID of the tool call.
     pub id: Option<String>,
     /// The type of the tool call (defaults to "function" if not provided).
@@ -1152,65 +1148,84 @@ pub fn chat_message_to_openai_message(chat_msg: ChatMessage) -> OpenAIChatMessag
     }
 }
 
-/// Creates a structured SSE stream that returns `StreamResponse` objects
-///
-/// Buffer required to accumulate JSON payload lines that are split across multiple SSE chunks
-/// The id of the call a fragment belongs to: its own, remembered for its
-/// index, or else the one that index was opened with.
-fn call_id_of(
-    call_ids: &mut std::collections::HashMap<usize, String>,
+#[derive(Deserialize)]
+struct SseChunk {
+    choices: Vec<SseChoice>,
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+struct SseChoice {
+    #[serde(default)]
+    index: usize,
+    delta: SseDelta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SseDelta {
+    content: Option<String>,
+    tool_calls: Option<Vec<SseToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct SseToolCall {
     index: Option<usize>,
+    #[serde(flatten)]
+    call: StreamToolCall,
+}
+
+/// The id on a fragment, or the one its choice and tool index previously opened.
+fn call_id_of(
+    call_ids: &mut HashMap<(usize, usize), String>,
+    key: Option<(usize, usize)>,
     id: Option<String>,
 ) -> String {
-    match (index, id.filter(|id| !id.is_empty())) {
-        (Some(index), Some(id)) => {
-            call_ids.insert(index, id.clone());
+    match (key, id.filter(|id| !id.is_empty())) {
+        (Some(key), Some(id)) => {
+            call_ids.insert(key, id.clone());
             id
         }
         (None, Some(id)) => id,
-        (Some(index), None) => call_ids.get(&index).cloned().unwrap_or_default(),
+        (Some(key), None) => call_ids.get(&key).cloned().unwrap_or_default(),
         (None, None) => String::new(),
     }
 }
 
+/// Creates a structured SSE stream that returns `StreamResponse` objects.
 pub fn create_sse_stream(
     response: reqwest::Response,
     normalize_response: bool,
 ) -> std::pin::Pin<Box<dyn Stream<Item = Result<StreamResponse, LLMError>> + Send>> {
     struct SSEStreamParser {
         event_buffer: String,
-        /// With `normalize_response`: the calls being put together, in the
-        /// order they were opened.
-        tool_buffers: Vec<ToolCall>,
-        /// The id each call index was opened with.
-        call_ids: std::collections::HashMap<usize, String>,
+        /// Normalized calls, tagged with their choice and kept in opening order.
+        tool_buffers: Vec<(usize, ToolCall)>,
+        call_ids: HashMap<(usize, usize), String>,
         usage: Option<Usage>,
         results: Vec<Result<StreamResponse, LLMError>>,
         normalize_response: bool,
     }
+
     impl SSEStreamParser {
         fn new(normalize_response: bool) -> Self {
             Self {
                 event_buffer: String::new(),
                 usage: None,
                 results: Vec::new(),
-                call_ids: std::collections::HashMap::new(),
+                call_ids: HashMap::new(),
                 tool_buffers: Vec::new(),
                 normalize_response,
             }
         }
 
-        /// Hand on every buffered call as its own `StreamResponse`.
-        fn push_tool_call(&mut self) {
-            for tool_call in std::mem::take(&mut self.tool_buffers) {
-                if tool_call.function.name.is_empty() {
-                    continue;
-                }
+        fn push_delta(&mut self, content: Option<String>, tool_calls: Option<Vec<ToolCall>>) {
+            if content.is_some() || tool_calls.is_some() {
                 self.results.push(Ok(StreamResponse {
                     choices: vec![StreamChoice {
                         delta: StreamDelta {
-                            content: None,
-                            tool_calls: Some(vec![tool_call]),
+                            content,
+                            tool_calls,
                         },
                         finish_reason: None,
                     }],
@@ -1219,36 +1234,82 @@ pub fn create_sse_stream(
             }
         }
 
-        /// The buffer a fragment belongs to: the one its id names; without
-        /// an id, a new one when it names a function, else the latest.
-        fn tool_buffer_for(&mut self, call: &ToolCall) -> &mut ToolCall {
-            let found = if call.id.is_empty() {
-                (call.function.name.is_empty() && !self.tool_buffers.is_empty())
-                    .then(|| self.tool_buffers.len() - 1)
-            } else {
-                self.tool_buffers.iter().position(|b| b.id == call.id)
-            };
-            let at = found.unwrap_or_else(|| {
-                self.tool_buffers.push(ToolCall {
-                    id: call.id.clone(),
-                    call_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: String::new(),
-                        arguments: String::new(),
-                    },
-                });
-                self.tool_buffers.len() - 1
-            });
-            &mut self.tool_buffers[at]
+        /// Emit the completed choice's calls, or all remaining calls on [DONE].
+        fn flush_tool_calls(&mut self, choice_index: Option<usize>) {
+            let (completed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tool_buffers)
+                .into_iter()
+                .partition(|(index, _)| choice_index.is_none_or(|choice| *index == choice));
+            self.tool_buffers = pending;
+            for (_, call) in completed {
+                if !call.function.name.is_empty() {
+                    self.push_delta(None, Some(vec![call]));
+                }
+            }
         }
 
-        /// Parse the accumulated event_buffer as one SSE event
+        fn buffer_tool_call(&mut self, choice_index: usize, call: ToolCall) {
+            let existing = self.tool_buffers.iter_mut().rfind(|(index, buffered)| {
+                *index == choice_index
+                    && if call.id.is_empty() {
+                        call.function.name.is_empty()
+                    } else {
+                        call.id == buffered.id
+                    }
+            });
+            let Some((_, buffer)) = existing else {
+                self.tool_buffers.push((choice_index, call));
+                return;
+            };
+            if !call.function.name.is_empty() {
+                buffer.function.name = call.function.name;
+            }
+            buffer.function.arguments.push_str(&call.function.arguments);
+            if !call.call_type.is_empty() {
+                buffer.call_type = call.call_type;
+            }
+        }
+
+        fn handle_choice(&mut self, choice: SseChoice) {
+            let tool_calls = choice.delta.tool_calls.map(|fragments| {
+                fragments
+                    .into_iter()
+                    .map(|SseToolCall { index, call }| ToolCall {
+                        id: call_id_of(
+                            &mut self.call_ids,
+                            index.map(|tool_index| (choice.index, tool_index)),
+                            call.id,
+                        ),
+                        call_type: call.call_type,
+                        function: FunctionCall {
+                            name: call.function.name.unwrap_or_default(),
+                            arguments: call.function.arguments,
+                        },
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if !self.normalize_response {
+                self.push_delta(choice.delta.content, tool_calls);
+                return;
+            }
+
+            for call in tool_calls.into_iter().flatten() {
+                self.buffer_tool_call(choice.index, call);
+            }
+            self.push_delta(choice.delta.content, None);
+            // Calls can interleave with other calls or text. Only a completion
+            // signal lets us hand on the whole calls before [DONE].
+            if choice.finish_reason.as_deref() == Some("tool_calls") {
+                self.flush_tool_calls(Some(choice.index));
+            }
+        }
+
+        /// Parse the accumulated event_buffer as one SSE event.
         fn parse_event(&mut self) {
             let mut data_payload = String::new();
             for line in self.event_buffer.lines() {
                 if let Some(data) = line.strip_prefix("data: ") {
                     if data == "[DONE]" {
-                        self.push_tool_call();
+                        self.flush_tool_calls(None);
                         if let Some(usage) = self.usage.clone() {
                             self.results.push(Ok(StreamResponse {
                                 choices: vec![StreamChoice {
@@ -1268,65 +1329,13 @@ pub fn create_sse_stream(
                     data_payload.push_str(line);
                 }
             }
-            if data_payload.is_empty() {
-                return;
-            }
-            if let Ok(response) = serde_json::from_str::<StreamChunk>(&data_payload) {
-                if let Some(resp_usage) = response.usage.clone() {
-                    self.usage = Some(resp_usage);
+
+            if let Ok(response) = serde_json::from_str::<SseChunk>(&data_payload) {
+                if response.usage.is_some() {
+                    self.usage = response.usage;
                 }
-                for choice in &response.choices {
-                    let content = choice.delta.content.clone();
-                    // Map StreamToolCall (some fields are optional) to ToolCall
-                    // A `ToolCall` has no index, so every fragment is given
-                    // the id its index was opened with: a caller can then tell
-                    // the calls of a turn apart when their fragments interleave.
-                    let call_ids = &mut self.call_ids;
-                    let tool_calls: Option<Vec<ToolCall>> =
-                        choice.delta.tool_calls.clone().map(|calls| {
-                            calls
-                                .into_iter()
-                                .map(|c| ToolCall {
-                                    id: call_id_of(call_ids, c.index, c.id),
-                                    call_type: c.call_type,
-                                    function: FunctionCall {
-                                        name: c.function.name.unwrap_or_default(),
-                                        arguments: c.function.arguments,
-                                    },
-                                })
-                                .collect::<Vec<ToolCall>>()
-                        });
-                    if content.is_some() || tool_calls.is_some() {
-                        if self.normalize_response && tool_calls.is_some() {
-                            // Each call is put together in its own buffer and
-                            // handed on whole when the stream ends: with two
-                            // calls open, their fragments may arrive in turns.
-                            if let Some(calls) = &tool_calls {
-                                for call in calls {
-                                    let buffer = self.tool_buffer_for(call);
-                                    if !call.function.name.is_empty() {
-                                        buffer.function.name = call.function.name.clone();
-                                    }
-                                    buffer.function.arguments.push_str(&call.function.arguments);
-                                    if !call.call_type.is_empty() {
-                                        buffer.call_type = call.call_type.clone();
-                                    }
-                                }
-                            }
-                        } else {
-                            self.push_tool_call();
-                            self.results.push(Ok(StreamResponse {
-                                choices: vec![StreamChoice {
-                                    delta: StreamDelta {
-                                        content,
-                                        tool_calls,
-                                    },
-                                    finish_reason: None,
-                                }],
-                                usage: None,
-                            }));
-                        }
-                    }
+                for choice in response.choices {
+                    self.handle_choice(choice);
                 }
             }
         }
@@ -1391,6 +1400,7 @@ mod tests {
         [
             frame(r#"{"index":0,"id":"call_a","type":"function","function":{"name":"first","arguments":""}}"#),
             frame(r#"{"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":""}}"#),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Checking both calls.\"}}]}\n\n".to_string(),
             frame(r#"{"index":0,"function":{"arguments":"{\"a\":1}"}}"#),
             frame(r#"{"index":1,"function":{"arguments":"{\"b\":2}"}}"#),
             "data: [DONE]\n\n".to_string(),
@@ -1450,6 +1460,110 @@ mod tests {
                 ("call_b", "second", "{\"b\":2}"),
             ]
         );
+    }
+
+    #[test]
+    fn public_stream_tool_call_keeps_its_literal_and_serialized_shape() {
+        let call = StreamToolCall {
+            id: Some("call_a".into()),
+            call_type: "function".into(),
+            function: StreamFunctionCall {
+                name: Some("lookup".into()),
+                arguments: "{}".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(call).unwrap(),
+            serde_json::json!({
+                "id": "call_a",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"}
+            })
+        );
+    }
+
+    fn tool_frame(choice_index: usize, tool_call: serde_json::Value) -> String {
+        let event = serde_json::json!({
+            "choices": [{"index": choice_index, "delta": {"tool_calls": [tool_call]}}]
+        });
+        format!("data: {event}\n\n")
+    }
+
+    fn tool_calls_finished(choice_index: usize) -> String {
+        let event = serde_json::json!({
+            "choices": [{"index": choice_index, "delta": {}, "finish_reason": "tool_calls"}]
+        });
+        format!("data: {event}\n\n")
+    }
+
+    #[tokio::test]
+    async fn normalized_sequential_calls_are_delivered_on_tool_finish_with_body_open() {
+        use futures::FutureExt;
+        use serde_json::json;
+
+        let frames = [
+            tool_frame(
+                0,
+                json!({"index": 0, "id": "call_a", "function": {"name": "first", "arguments": ""}}),
+            ),
+            tool_frame(
+                0,
+                json!({"index": 0, "function": {"arguments": "{\"a\":1}"}}),
+            ),
+            tool_frame(
+                0,
+                json!({"index": 1, "id": "call_b", "function": {"name": "second", "arguments": ""}}),
+            ),
+            tool_frame(
+                0,
+                json!({"index": 1, "function": {"arguments": "{\"b\":2}"}}),
+            ),
+            tool_calls_finished(0),
+        ];
+        let bytes = Ok::<_, std::io::Error>(bytes::Bytes::from(frames.concat()));
+        let body = reqwest::Body::wrap_stream(
+            futures::stream::iter([bytes]).chain(futures::stream::pending()),
+        );
+        let mut stream = create_sse_stream(http::Response::new(body).into(), true);
+        for (id, arguments) in [("call_a", "{\"a\":1}"), ("call_b", "{\"b\":2}")] {
+            let frame = stream
+                .next()
+                .now_or_never()
+                .flatten()
+                .expect("tool call should arrive before EOF or [DONE]")
+                .unwrap();
+            let call = &frame.choices[0].delta.tool_calls.as_ref().unwrap()[0];
+            assert_eq!(call.id, id);
+            assert_eq!(call.function.arguments, arguments);
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_indices_and_completion_are_scoped_to_each_choice() {
+        use serde_json::json;
+
+        let body = [
+            tool_frame(0, json!({"index": 0, "id": "call_a", "function": {"name": "first", "arguments": ""}})),
+            tool_frame(1, json!({"index": 0, "id": "call_b", "function": {"name": "second", "arguments": ""}})),
+            tool_frame(0, json!({"index": 0, "function": {"arguments": "{\"a\":1}"}})),
+            tool_calls_finished(0),
+            tool_frame(1, json!({"index": 0, "function": {"arguments": "{\"b\":2}"}})),
+            tool_calls_finished(1),
+            "data: [DONE]\n\n".to_string(),
+        ].concat();
+        for normalize in [false, true] {
+            let calls = streamed_calls(&body, normalize).await;
+            let with_arguments: Vec<_> = calls
+                .iter()
+                .filter(|call| !call.function.arguments.is_empty())
+                .map(|call| (call.id.as_str(), call.function.arguments.as_str()))
+                .collect();
+            assert_eq!(
+                with_arguments,
+                vec![("call_a", "{\"a\":1}"), ("call_b", "{\"b\":2}")]
+            );
+            assert_eq!(calls.len(), if normalize { 2 } else { 4 });
+        }
     }
 
     /// A network read may end anywhere in an SSE line, even inside `data: `;
