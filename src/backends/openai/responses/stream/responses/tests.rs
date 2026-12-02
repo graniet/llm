@@ -163,6 +163,57 @@ async fn a_done_sentinel_after_a_failure_adds_nothing() {
     assert!(results[1].is_err());
 }
 
+const INCOMPLETE_WITH_USAGE: &str = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+
+/// The outcome and its usage are handed on, and that is all.
+fn assert_one_filtered_ending(results: &[Result<crate::chat::StreamResponse, LLMError>]) {
+    assert_eq!(results.len(), 2, "{results:?}");
+    let finish = results[0].as_ref().unwrap();
+    assert_eq!(
+        finish.choices[0].finish_reason.as_deref(),
+        Some("content_filter")
+    );
+    assert!(results[1].as_ref().unwrap().usage.is_some());
+}
+
+/// A frame that does not parse, after the outcome, is not a second ending.
+#[tokio::test]
+async fn a_broken_frame_after_the_outcome_adds_no_error() {
+    let results = collect(&[INCOMPLETE_WITH_USAGE, "data: {not json\n\n"]).await;
+
+    assert_one_filtered_ending(&results);
+}
+
+/// Nor is a connection reset after it: nothing more is read from upstream.
+#[tokio::test]
+async fn a_reset_after_the_outcome_adds_no_error() {
+    let response = create_mock_response_then_reset(INCOMPLETE_WITH_USAGE.to_string());
+    let results: Vec<_> = create_responses_stream_responses(response, false)
+        .collect()
+        .await;
+
+    assert_one_filtered_ending(&results);
+}
+
+/// A response whose body is cut by a connection reset after `data`.
+fn create_mock_response_then_reset(data: String) -> reqwest::Response {
+    use http_body_util::StreamBody;
+
+    let frames: Vec<Result<hyper::body::Frame<Bytes>, std::io::Error>> = vec![
+        Ok(hyper::body::Frame::data(Bytes::from(data))),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        )),
+    ];
+    let body = reqwest::Body::wrap(StreamBody::new(futures::stream::iter(frames)));
+    http::Response::builder()
+        .status(200)
+        .body(body)
+        .unwrap()
+        .into()
+}
+
 fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::Response {
     use http_body_util::StreamBody;
     use reqwest::Body;

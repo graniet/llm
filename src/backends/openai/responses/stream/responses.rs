@@ -25,7 +25,11 @@ pub(crate) fn create_responses_stream_responses(
         .bytes_stream()
         .scan(
             ResponsesStreamResponseParser::new(normalize_response, end),
-            |parser, chunk| futures::future::ready(Some(parser.handle_chunk(chunk))),
+            // The outcome is known: nothing more is read from upstream, so
+            // a broken frame or a reset after it cannot add a second ending.
+            |parser, chunk| {
+                futures::future::ready((!parser.finished).then(|| parser.handle_chunk(chunk)))
+            },
         )
         .flat_map(futures::stream::iter)
         .chain(futures::stream::iter(
@@ -77,6 +81,9 @@ impl ResponsesStreamResponseParser {
     }
 
     fn parse_event(&mut self, event: &str) {
+        if self.finished {
+            return;
+        }
         let payload = match extract_payload(event) {
             Some(payload) => payload,
             None => return,

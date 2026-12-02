@@ -138,6 +138,65 @@ async fn a_done_sentinel_after_the_outcome_adds_no_second_ending() {
     ));
 }
 
+const CONTENT_FILTERED: &str = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n";
+
+fn assert_one_filtered_ending(results: &[Result<StreamChunk, crate::error::LLMError>]) {
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(matches!(
+        &results[0],
+        Ok(StreamChunk::Done { stop_reason }) if stop_reason == "content_filtered"
+    ));
+}
+
+/// A frame that does not parse, after the outcome, is not a second ending.
+#[tokio::test]
+async fn a_broken_frame_after_the_outcome_adds_no_error() {
+    let results = collect(&[CONTENT_FILTERED, "data: {not json\n\n"]).await;
+
+    assert_one_filtered_ending(&results);
+}
+
+/// Nor is a connection reset after it: nothing more is read from upstream.
+#[tokio::test]
+async fn a_reset_after_the_outcome_adds_no_error() {
+    let response = create_mock_response_then_reset(CONTENT_FILTERED.to_string());
+    let results: Vec<_> = create_responses_stream_chunks(response).collect().await;
+
+    assert_one_filtered_ending(&results);
+}
+
+/// A reset before any outcome is still the error it was.
+#[tokio::test]
+async fn a_reset_before_the_outcome_is_an_error() {
+    let response = create_mock_response_then_reset(CALL_ADDED.to_string());
+    let results: Vec<_> = create_responses_stream_chunks(response).collect().await;
+
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(matches!(
+        &results[1],
+        Err(crate::error::LLMError::HttpError(_))
+    ));
+}
+
+/// A response whose body is cut by a connection reset after `data`.
+fn create_mock_response_then_reset(data: String) -> reqwest::Response {
+    use http_body_util::StreamBody;
+
+    let frames: Vec<Result<hyper::body::Frame<Bytes>, std::io::Error>> = vec![
+        Ok(hyper::body::Frame::data(Bytes::from(data))),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        )),
+    ];
+    let body = reqwest::Body::wrap(StreamBody::new(futures::stream::iter(frames)));
+    http::Response::builder()
+        .status(200)
+        .body(body)
+        .unwrap()
+        .into()
+}
+
 fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::Response {
     use http_body_util::StreamBody;
     use reqwest::Body;
