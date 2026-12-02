@@ -1179,7 +1179,9 @@ pub fn create_sse_stream(
 ) -> std::pin::Pin<Box<dyn Stream<Item = Result<StreamResponse, LLMError>> + Send>> {
     struct SSEStreamParser {
         event_buffer: String,
-        tool_buffer: ToolCall,
+        /// With `normalize_response`: the calls being put together, in the
+        /// order they were opened.
+        tool_buffers: Vec<ToolCall>,
         /// The id each call index was opened with.
         call_ids: std::collections::HashMap<usize, String>,
         usage: Option<Usage>,
@@ -1193,40 +1195,51 @@ pub fn create_sse_stream(
                 usage: None,
                 results: Vec::new(),
                 call_ids: std::collections::HashMap::new(),
-                tool_buffer: ToolCall {
-                    id: String::new(),
-                    call_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: String::new(),
-                        arguments: String::new(),
-                    },
-                },
+                tool_buffers: Vec::new(),
                 normalize_response,
             }
         }
 
-        /// Push the current `tool_buffer` as a `StreamResponse` and reset it
+        /// Hand on every buffered call as its own `StreamResponse`.
         fn push_tool_call(&mut self) {
-            if self.normalize_response && !self.tool_buffer.function.name.is_empty() {
+            for tool_call in std::mem::take(&mut self.tool_buffers) {
+                if tool_call.function.name.is_empty() {
+                    continue;
+                }
                 self.results.push(Ok(StreamResponse {
                     choices: vec![StreamChoice {
                         delta: StreamDelta {
                             content: None,
-                            tool_calls: Some(vec![self.tool_buffer.clone()]),
+                            tool_calls: Some(vec![tool_call]),
                         },
                         finish_reason: None,
                     }],
                     usage: None,
                 }));
             }
-            self.tool_buffer = ToolCall {
-                id: String::new(),
-                call_type: "function".to_string(),
-                function: FunctionCall {
-                    name: String::new(),
-                    arguments: String::new(),
-                },
+        }
+
+        /// The buffer a fragment belongs to: the one its id names; without
+        /// an id, a new one when it names a function, else the latest.
+        fn tool_buffer_for(&mut self, call: &ToolCall) -> &mut ToolCall {
+            let found = if call.id.is_empty() {
+                (call.function.name.is_empty() && !self.tool_buffers.is_empty())
+                    .then(|| self.tool_buffers.len() - 1)
+            } else {
+                self.tool_buffers.iter().position(|b| b.id == call.id)
             };
+            let at = found.unwrap_or_else(|| {
+                self.tool_buffers.push(ToolCall {
+                    id: call.id.clone(),
+                    call_type: "function".to_string(),
+                    function: FunctionCall {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
+                });
+                self.tool_buffers.len() - 1
+            });
+            &mut self.tool_buffers[at]
         }
 
         /// Parse the accumulated event_buffer as one SSE event
@@ -1285,25 +1298,18 @@ pub fn create_sse_stream(
                         });
                     if content.is_some() || tool_calls.is_some() {
                         if self.normalize_response && tool_calls.is_some() {
-                            // If normalize_response is enabled, accumulate tool call outputs
+                            // Each call is put together in its own buffer and
+                            // handed on whole when the stream ends: with two
+                            // calls open, their fragments may arrive in turns.
                             if let Some(calls) = &tool_calls {
                                 for call in calls {
-                                    // println!("Accumulating tool call: {:?}", call);
+                                    let buffer = self.tool_buffer_for(call);
                                     if !call.function.name.is_empty() {
-                                        self.push_tool_call();
-                                        self.tool_buffer.function.name = call.function.name.clone();
+                                        buffer.function.name = call.function.name.clone();
                                     }
-                                    if !call.function.arguments.is_empty() {
-                                        self.tool_buffer
-                                            .function
-                                            .arguments
-                                            .push_str(&call.function.arguments);
-                                    }
-                                    if !call.id.is_empty() {
-                                        self.tool_buffer.id = call.id.clone();
-                                    }
+                                    buffer.function.arguments.push_str(&call.function.arguments);
                                     if !call.call_type.is_empty() {
-                                        self.tool_buffer.call_type = call.call_type.clone();
+                                        buffer.call_type = call.call_type.clone();
                                     }
                                 }
                             }
@@ -1376,28 +1382,38 @@ mod tests {
             .into()
     }
 
-    /// Two calls open, then their arguments arrive apart: each fragment
-    /// carries the id of the call its index names, so neither call ends up
-    /// with the other's arguments.
-    #[tokio::test]
-    async fn create_sse_stream_names_the_call_of_every_fragment() {
+    /// Two calls open before either has its arguments, which then arrive
+    /// apart; a later fragment carries its index, not its id.
+    fn interleaved_calls() -> String {
         let frame = |tool_calls: &str| {
             format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{tool_calls}]}}}}]}}\n\n")
         };
-        let body = [
+        [
             frame(r#"{"index":0,"id":"call_a","type":"function","function":{"name":"first","arguments":""}}"#),
             frame(r#"{"index":1,"id":"call_b","type":"function","function":{"name":"second","arguments":""}}"#),
             frame(r#"{"index":0,"function":{"arguments":"{\"a\":1}"}}"#),
             frame(r#"{"index":1,"function":{"arguments":"{\"b\":2}"}}"#),
             "data: [DONE]\n\n".to_string(),
         ]
-        .concat();
-        let stream = create_sse_stream(split_response(body.as_bytes(), body.len()), false);
-        let calls: Vec<ToolCall> = stream
-            .filter_map(|r| async move { r.ok()?.choices.first()?.delta.tool_calls.clone() })
-            .collect::<Vec<_>>()
-            .await
-            .concat();
+        .concat()
+    }
+
+    async fn streamed_calls(body: &str, normalize_response: bool) -> Vec<ToolCall> {
+        create_sse_stream(
+            split_response(body.as_bytes(), body.len()),
+            normalize_response,
+        )
+        .filter_map(|r| async move { r.ok()?.choices.first()?.delta.tool_calls.clone() })
+        .collect::<Vec<_>>()
+        .await
+        .concat()
+    }
+
+    /// Each fragment carries the id of the call its index names, so neither
+    /// call ends up with the other's arguments.
+    #[tokio::test]
+    async fn create_sse_stream_names_the_call_of_every_fragment() {
+        let calls = streamed_calls(&interleaved_calls(), false).await;
 
         let arguments_of = |id: &str| -> String {
             calls
@@ -1409,6 +1425,31 @@ mod tests {
         assert_eq!(calls.len(), 4);
         assert_eq!(arguments_of("call_a"), "{\"a\":1}");
         assert_eq!(arguments_of("call_b"), "{\"b\":2}");
+    }
+
+    /// Handed on whole (`normalize_response`), each call has its own name and
+    /// arguments, in the order the calls were opened.
+    #[tokio::test]
+    async fn create_sse_stream_puts_interleaved_calls_together_one_by_one() {
+        let calls = streamed_calls(&interleaved_calls(), true).await;
+
+        let seen: Vec<(&str, &str, &str)> = calls
+            .iter()
+            .map(|call| {
+                (
+                    call.id.as_str(),
+                    call.function.name.as_str(),
+                    call.function.arguments.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("call_a", "first", "{\"a\":1}"),
+                ("call_b", "second", "{\"b\":2}"),
+            ]
+        );
     }
 
     /// A network read may end anywhere in an SSE line, even inside `data: `;
