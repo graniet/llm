@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+pub use crate::rate_limit::RateLimitInfo;
+
 /// Error types that can occur when interacting with LLM providers.
 #[derive(Debug, Error)]
 pub enum LLMError {
@@ -20,6 +22,17 @@ pub enum LLMError {
     ResponseFormatError {
         message: String,
         raw_response: String,
+    },
+    /// The provider answered with a non-success HTTP status. Keeps the status
+    /// and the rate-limit headers so callers can wait, back off or explain.
+    /// Displays like [`LLMError::ResponseFormatError`] so existing text stays
+    /// the same.
+    #[error("Response format error: {message}. Raw response: {body}")]
+    UpstreamStatus {
+        status: u16,
+        message: String,
+        body: String,
+        rate_limit: Box<RateLimitInfo>,
     },
     /// Generic error
     #[error("Generic error: {0}")]

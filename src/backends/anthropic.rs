@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::rate_limit::upstream_status_error;
 use crate::{
     builder::{LLMBackend, SystemContent, SystemPrompt},
     chat::{
@@ -1090,12 +1091,7 @@ impl ChatProvider for Anthropic {
 
         let response = request.send().await?;
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("Anthropic API returned error status: {status}"),
-                raw_response: error_text,
-            });
+            return Err(upstream_status_error("Anthropic API", response).await);
         }
         let stream = crate::chat::create_sse_stream(response, parse_anthropic_sse_chunk);
         Ok(match self.config.output_validator.clone() {
@@ -1197,12 +1193,7 @@ impl ChatProvider for Anthropic {
         log::debug!("Anthropic HTTP status: {}", response.status());
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("Anthropic API returned error status: {status}"),
-                raw_response: error_text,
-            });
+            return Err(upstream_status_error("Anthropic API", response).await);
         }
 
         let stream = create_anthropic_tool_stream(response);

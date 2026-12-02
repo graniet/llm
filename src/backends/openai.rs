@@ -10,6 +10,7 @@ use crate::providers::openai_compatible::{
     OpenAIChatMessage, OpenAICompatibleProvider, OpenAIProviderConfig, OpenAIResponseFormat,
     OpenAIStreamOptions,
 };
+use crate::rate_limit::upstream_status_error;
 use crate::{
     chat::{
         ChatMessage, ChatProvider, ChatResponse, StreamChunk, StreamResponse,
@@ -692,12 +693,7 @@ impl OpenAI {
         if response.status().is_success() {
             return Ok(response);
         }
-        let status = response.status();
-        let error_text = response.text().await?;
-        Err(LLMError::ResponseFormatError {
-            message: format!("{context} returned error status: {status}"),
-            raw_response: error_text,
-        })
+        Err(upstream_status_error(context, response).await)
     }
 
     async fn send_and_parse_responses<T: DeserializeOwned, B: Serialize>(
@@ -834,6 +830,66 @@ mod with_client_tests {
         let answer = provider.chat(&[message]).await.unwrap();
         assert_eq!(answer.text().as_deref(), Some("pooled"));
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn responses_stream_open_429_keeps_rate_limit_headers() {
+        use futures::StreamExt as _;
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/v1/responses")
+            .with_status(429)
+            .with_header("retry-after-ms", "300")
+            .with_header("x-ratelimit-remaining-tokens", "0")
+            .with_body(r#"{"error":{"code":"429"}}"#)
+            .create_async()
+            .await;
+        let provider = OpenAI::new(
+            "test-key",
+            Some(format!("{}/v1/", server.url())),
+            Some("m".to_string()),
+            None,
+            None,
+            Some(30),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let message = crate::chat::ChatMessage::user().content("Hi").build();
+        let err = match provider.chat_stream_with_tools(&[message], None).await {
+            Ok(mut stream) => panic!("expected an error, got a stream: {:?}", stream.next().await),
+            Err(err) => err,
+        };
+
+        let LLMError::UpstreamStatus {
+            status, rate_limit, ..
+        } = err
+        else {
+            panic!("expected UpstreamStatus, got {err:?}");
+        };
+        assert_eq!(status, 429);
+        assert_eq!(
+            rate_limit.retry_after,
+            Some(std::time::Duration::from_millis(300))
+        );
+        assert_eq!(rate_limit.remaining_tokens, Some(0));
     }
 
     #[test]

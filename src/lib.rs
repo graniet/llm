@@ -52,6 +52,9 @@ pub mod embedding;
 /// Error types and handling
 pub mod error;
 
+/// Rate-limit and retry hints read from a provider's error answer.
+pub mod rate_limit;
+
 /// Validation wrapper for LLM providers with retry capabilities
 pub mod validated_llm;
 

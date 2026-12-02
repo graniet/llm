@@ -5,6 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 #[cfg(feature = "azure_openai")]
+use crate::rate_limit::upstream_status_error;
 use crate::{
     builder::LLMBackend,
     chat::Tool,
@@ -766,14 +767,10 @@ impl AzureOpenAI {
             .json(body)
             .send()
             .await?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            return Err(LLMError::ResponseFormatError {
-                message: format!("Azure API returned error status: {status}"),
-                raw_response: text,
-            });
+        if !response.status().is_success() {
+            return Err(upstream_status_error("Azure API", response).await);
         }
+        let text = response.text().await?;
         serde_json::from_str(&text).map_err(|e| LLMError::ResponseFormatError {
             message: format!("Failed to decode Azure API response: {e}"),
             raw_response: text,
@@ -1050,12 +1047,7 @@ impl ChatProvider for AzureOpenAI {
 
         // If we got a non-200 response, let's get the error details
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("Azure OpenAI API returned error status: {status}"),
-                raw_response: error_text,
-            });
+            return Err(upstream_status_error("Azure OpenAI API", response).await);
         }
 
         // Parse the successful response
@@ -1209,12 +1201,7 @@ impl ChatProvider for AzureOpenAI {
         log::debug!("Azure OpenAI stream HTTP status: {}", response.status());
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("Azure OpenAI API returned error status: {status}"),
-                raw_response: error_text,
-            });
+            return Err(upstream_status_error("Azure OpenAI API", response).await);
         }
 
         Ok(create_sse_stream(response, false))
@@ -1320,12 +1307,7 @@ impl ChatProvider for AzureOpenAI {
         let response = request.send().await?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("Azure OpenAI API returned error status: {status}"),
-                raw_response: error_text,
-            });
+            return Err(upstream_status_error("Azure OpenAI API", response).await);
         }
 
         Ok(create_azure_sse_stream_with_tools(response))
@@ -1694,7 +1676,9 @@ mod tests {
             .mock("POST", "/models/embeddings")
             .match_query(mockito::Matcher::Any)
             .with_status(429)
-            .with_body("slow down")
+            .with_header("retry-after-ms", "1500")
+            .with_header("x-ratelimit-remaining-tokens", "0")
+            .with_body(r#"{"error":{"code":"429","message":"slow down"}}"#)
             .create_async()
             .await;
 
@@ -1705,10 +1689,69 @@ mod tests {
             })
             .await;
 
-        assert!(matches!(
-            result,
-            Err(LLMError::ResponseFormatError { raw_response, .. }) if raw_response == "slow down"
-        ));
+        let Err(LLMError::UpstreamStatus {
+            status,
+            rate_limit,
+            body,
+            ..
+        }) = result
+        else {
+            panic!("expected UpstreamStatus, got {result:?}");
+        };
+        assert_eq!(status, 429);
+        assert!(body.contains("slow down"));
+        assert_eq!(
+            rate_limit.retry_after,
+            Some(std::time::Duration::from_millis(1500))
+        );
+        assert_eq!(rate_limit.remaining_tokens, Some(0));
+        assert_eq!(rate_limit.provider_code.as_deref(), Some("429"));
+    }
+
+    #[tokio::test]
+    async fn chat_429_keeps_status_and_rate_limit_headers() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", mockito::Matcher::Regex("chat/completions$".into()))
+            .with_status(429)
+            .with_header("retry-after", "20")
+            .with_header("x-ratelimit-remaining-requests", "0")
+            .with_body(r#"{"error":{"code":"RateLimitReached"}}"#)
+            .create_async()
+            .await;
+        let client = crate::builder::LLMBuilder::new()
+            .backend(crate::builder::LLMBackend::AzureOpenAI)
+            .api_key("test-key")
+            .base_url(server.url())
+            .deployment_id("gpt-6-luna")
+            .build()
+            .unwrap();
+
+        let err = client
+            .chat(&[ChatMessage::user().content("hi").build()])
+            .await
+            .unwrap_err();
+
+        let LLMError::UpstreamStatus {
+            status, rate_limit, ..
+        } = &err
+        else {
+            panic!("expected UpstreamStatus, got {err:?}");
+        };
+        assert_eq!(*status, 429);
+        assert_eq!(
+            rate_limit.retry_after,
+            Some(std::time::Duration::from_secs(20))
+        );
+        assert_eq!(rate_limit.remaining_requests, Some(0));
+        assert_eq!(
+            rate_limit.provider_code.as_deref(),
+            Some("RateLimitReached")
+        );
+        // The text callers already parse stays the same.
+        assert!(err
+            .to_string()
+            .starts_with("Response format error: Azure OpenAI API returned error status: 429"));
     }
 
     #[tokio::test]

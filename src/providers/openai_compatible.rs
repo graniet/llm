@@ -5,6 +5,7 @@
 
 use crate::chat::{StreamChoice, StreamChunk as ChatStreamChunk, StreamDelta};
 use crate::error::LLMError;
+use crate::rate_limit::upstream_status_error;
 use crate::FunctionCall;
 use crate::{
     chat::ChatResponse,
@@ -643,12 +644,9 @@ impl<T: OpenAIProviderConfig> ChatProvider for OpenAICompatibleProvider<T> {
         let response = request.send().await?;
         log::debug!("{} HTTP status: {}", T::PROVIDER_NAME, response.status());
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("{} API returned error status: {status}", T::PROVIDER_NAME),
-                raw_response: error_text,
-            });
+            return Err(
+                upstream_status_error(&format!("{} API", T::PROVIDER_NAME), response).await,
+            );
         }
         let resp_text = response.text().await?;
         let json_resp: Result<OpenAIChatResponse, serde_json::Error> =
@@ -764,12 +762,9 @@ impl<T: OpenAIProviderConfig> ChatProvider for OpenAICompatibleProvider<T> {
         let response = request.send().await?;
         log::debug!("{} HTTP status: {}", T::PROVIDER_NAME, response.status());
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("{} API returned error status: {status}", T::PROVIDER_NAME),
-                raw_response: error_text,
-            });
+            return Err(
+                upstream_status_error(&format!("{} API", T::PROVIDER_NAME), response).await,
+            );
         }
         Ok(create_sse_stream(response, self.config.normalize_response))
     }
@@ -881,12 +876,9 @@ impl<T: OpenAIProviderConfig> ChatProvider for OpenAICompatibleProvider<T> {
         log::debug!("{} HTTP status: {}", T::PROVIDER_NAME, response.status());
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await?;
-            return Err(LLMError::ResponseFormatError {
-                message: format!("{} API returned error status: {status}", T::PROVIDER_NAME),
-                raw_response: error_text,
-            });
+            return Err(
+                upstream_status_error(&format!("{} API", T::PROVIDER_NAME), response).await,
+            );
         }
 
         Ok(create_openai_tool_stream(response))

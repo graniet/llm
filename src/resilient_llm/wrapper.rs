@@ -7,6 +7,9 @@ use crate::{error::LLMError, LLMProvider};
 
 use super::config::ResilienceConfig;
 
+const REQUEST_TIMEOUT: u16 = 408;
+const TOO_MANY_REQUESTS: u16 = 429;
+
 /// Resilient wrapper that retries transient failures using exponential backoff.
 pub struct ResilientLLM {
     pub(super) inner: Box<dyn LLMProvider>,
@@ -54,6 +57,9 @@ impl ResilientLLM {
             LLMError::HttpError(_) => true,
             LLMError::ProviderError(_) => true,
             LLMError::ResponseFormatError { .. } => true,
+            LLMError::UpstreamStatus { status, .. } => {
+                *status == REQUEST_TIMEOUT || *status == TOO_MANY_REQUESTS || *status >= 500
+            }
             LLMError::JsonError(_) => true,
             LLMError::Generic(_) => true,
             LLMError::RetryExceeded { .. } => false,
