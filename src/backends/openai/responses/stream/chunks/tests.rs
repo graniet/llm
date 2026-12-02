@@ -85,6 +85,59 @@ async fn responses_stream_chunks_end_an_incomplete_response_with_its_reason() {
     );
 }
 
+async fn collect(events: &[&str]) -> Vec<Result<StreamChunk, crate::error::LLMError>> {
+    let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(events.concat()))];
+    create_responses_stream_chunks(create_mock_response(chunks))
+        .collect()
+        .await
+}
+
+const CALL_ADDED: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n";
+const HALF_ARGUMENTS: &str = "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"a\\\":\"}\n\n";
+const OUT_OF_TOKENS: &str = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
+
+fn completed_calls(results: &[Result<StreamChunk, crate::error::LLMError>]) -> usize {
+    results
+        .iter()
+        .filter(|r| matches!(r, Ok(StreamChunk::ToolUseComplete { .. })))
+        .count()
+}
+
+/// The output budget ran out midway through a call's arguments: `{"a":` is
+/// no call to make.
+#[tokio::test]
+async fn a_call_cut_off_by_an_incomplete_response_is_not_completed() {
+    let results = collect(&[CALL_ADDED, HALF_ARGUMENTS, OUT_OF_TOKENS]).await;
+
+    assert_eq!(completed_calls(&results), 0, "{results:?}");
+    assert!(matches!(
+        results.last(),
+        Some(Ok(StreamChunk::Done { stop_reason })) if stop_reason == "max_tokens"
+    ));
+}
+
+#[tokio::test]
+async fn a_function_item_done_as_incomplete_is_not_completed() {
+    let item_done = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"incomplete\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"a\\\":\"}}\n\n";
+    let results = collect(&[CALL_ADDED, HALF_ARGUMENTS, item_done, OUT_OF_TOKENS]).await;
+
+    assert_eq!(completed_calls(&results), 0, "{results:?}");
+}
+
+/// The first terminal event is the outcome: a `[DONE]` after it is not a
+/// second, different ending.
+#[tokio::test]
+async fn a_done_sentinel_after_the_outcome_adds_no_second_ending() {
+    let filtered = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n";
+    let results = collect(&[filtered, "data: [DONE]\n\n"]).await;
+
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(matches!(
+        &results[0],
+        Ok(StreamChunk::Done { stop_reason }) if stop_reason == "content_filtered"
+    ));
+}
+
 fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::Response {
     use http_body_util::StreamBody;
     use reqwest::Body;

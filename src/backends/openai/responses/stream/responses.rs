@@ -40,12 +40,14 @@ struct ResponsesStreamResponseParser {
     tool_states: HashMap<String, ToolState>,
     normalize_response: bool,
     end: StreamEnd,
+    finished: bool,
 }
 
 impl ResponsesStreamResponseParser {
     fn new(normalize_response: bool, end: StreamEnd) -> Self {
         Self {
             end,
+            finished: false,
             sse_buffer: SseEventBuffer::new(),
             results: Vec::new(),
             tool_states: HashMap::new(),
@@ -90,12 +92,11 @@ impl ResponsesStreamResponseParser {
     }
 
     fn handle_event(&mut self, event: Event) {
-        if matches!(
-            event,
-            Event::ResponseCompleted { .. }
-                | Event::ResponseIncomplete { .. }
-                | Event::ResponseFailed { .. }
-        ) {
+        if self.finished {
+            return;
+        }
+        if event.is_terminal() {
+            self.finished = true;
             self.end.reached();
         }
         match event {
@@ -116,7 +117,9 @@ impl ResponsesStreamResponseParser {
                 arguments,
                 output_index,
             } => self.handle_function_call_done(item_id, arguments, output_index),
-            Event::OutputItemDone { item_id, .. } => self.handle_output_item_done(&item_id),
+            Event::OutputItemDone {
+                item_id, complete, ..
+            } => self.handle_output_item_done(&item_id, complete),
             Event::ResponseCompleted { usage } => self.handle_response_completed(usage),
             Event::ResponseIncomplete { stop_reason, usage } => {
                 self.handle_response_incomplete(&stop_reason, usage)
@@ -125,13 +128,10 @@ impl ResponsesStreamResponseParser {
         }
     }
 
-    /// What was streamed stands; the last choice says why it stopped early.
+    /// The text streamed so far stands, and the last choice says why it
+    /// stopped early. A call still open was cut off midway: it is dropped.
     fn handle_response_incomplete(&mut self, stop_reason: &str, usage: Option<Usage>) {
-        if self.normalize_response {
-            self.finish_all_tool_calls();
-        } else {
-            self.tool_states.clear();
-        }
+        self.tool_states.clear();
         self.results
             .push(Ok(stream_response_finish(finish_reason_of(stop_reason))));
         if let Some(usage) = usage {
@@ -204,8 +204,8 @@ impl ResponsesStreamResponseParser {
         }
     }
 
-    fn handle_output_item_done(&mut self, item_id: &str) {
-        if self.normalize_response {
+    fn handle_output_item_done(&mut self, item_id: &str, complete: bool) {
+        if self.normalize_response && complete {
             self.finish_tool_call(item_id);
         } else {
             self.tool_states.remove(item_id);

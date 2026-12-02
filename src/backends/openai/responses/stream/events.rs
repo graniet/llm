@@ -13,6 +13,19 @@ pub(super) struct ToolState {
     pub(super) output_index: usize,
 }
 
+impl ResponsesEvent {
+    /// Whether the event ends the response. The first one is the outcome;
+    /// what a provider sends after it (a trailing `[DONE]`) is not a second.
+    pub(super) fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::ResponseCompleted { .. }
+                | Self::ResponseIncomplete { .. }
+                | Self::ResponseFailed { .. }
+        )
+    }
+}
+
 pub(super) enum ResponsesEvent {
     OutputTextDelta {
         delta: String,
@@ -36,6 +49,9 @@ pub(super) enum ResponsesEvent {
     OutputItemDone {
         item_id: String,
         output_index: usize,
+        /// False for an item the provider ended as `incomplete`: its
+        /// arguments stop midway and are no call to make.
+        complete: bool,
     },
     ResponseCompleted {
         usage: Option<Usage>,
@@ -176,9 +192,11 @@ fn parse_output_item_done(value: &Value) -> Result<Option<ResponsesEvent>, LLMEr
         return Ok(None);
     }
     let item_id = string_field(item, "id")?;
+    let complete = item.get("status").and_then(|v| v.as_str()) != Some(ITEM_INCOMPLETE);
     Ok(Some(ResponsesEvent::OutputItemDone {
         item_id,
         output_index: output_index(value),
+        complete,
     }))
 }
 
@@ -191,6 +209,7 @@ fn parse_response_completed(value: &Value) -> Result<Option<ResponsesEvent>, LLM
     Ok(Some(ResponsesEvent::ResponseCompleted { usage }))
 }
 
+const ITEM_INCOMPLETE: &str = "incomplete";
 const INCOMPLETE_MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
 const INCOMPLETE_CONTENT_FILTER: &str = "content_filter";
 const UNKNOWN_FAILURE: &str = "the provider gave no reason";

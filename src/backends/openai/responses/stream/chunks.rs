@@ -34,12 +34,14 @@ struct ResponsesStreamChunkParser {
     tool_states: HashMap<String, ToolState>,
     saw_tool_call: bool,
     end: StreamEnd,
+    finished: bool,
 }
 
 impl ResponsesStreamChunkParser {
     fn new(end: StreamEnd) -> Self {
         Self {
             end,
+            finished: false,
             sse_buffer: SseEventBuffer::new(),
             results: Vec::new(),
             tool_states: HashMap::new(),
@@ -84,12 +86,11 @@ impl ResponsesStreamChunkParser {
     }
 
     fn handle_event(&mut self, event: ResponsesEvent) {
-        if matches!(
-            event,
-            ResponsesEvent::ResponseCompleted { .. }
-                | ResponsesEvent::ResponseIncomplete { .. }
-                | ResponsesEvent::ResponseFailed { .. }
-        ) {
+        if self.finished {
+            return;
+        }
+        if event.is_terminal() {
+            self.finished = true;
             self.end.reached();
         }
         match event {
@@ -115,12 +116,14 @@ impl ResponsesStreamChunkParser {
             ResponsesEvent::OutputItemDone {
                 item_id,
                 output_index,
-            } => self.handle_item_done(item_id, output_index),
+                complete,
+            } => self.handle_item_done(item_id, output_index, complete),
             ResponsesEvent::ResponseCompleted { .. } => {
                 self.handle_response_completed();
             }
             ResponsesEvent::ResponseIncomplete { stop_reason, .. } => {
-                self.flush_tool_states();
+                // A call still open was cut off midway: it is no call to make.
+                self.tool_states.clear();
                 self.results.push(Ok(StreamChunk::Done { stop_reason }));
             }
             ResponsesEvent::ResponseFailed { message } => {
@@ -176,8 +179,11 @@ impl ResponsesStreamChunkParser {
         }
     }
 
-    fn handle_item_done(&mut self, item_id: String, output_index: usize) {
-        if let Some(state) = self.tool_states.remove(&item_id) {
+    fn handle_item_done(&mut self, item_id: String, output_index: usize, complete: bool) {
+        let Some(state) = self.tool_states.remove(&item_id) else {
+            return;
+        };
+        if complete {
             self.results.push(Ok(StreamChunk::ToolUseComplete {
                 index: output_index,
                 tool_call: tool_call_with_arguments(&state, &state.arguments),

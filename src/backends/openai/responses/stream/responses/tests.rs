@@ -127,6 +127,42 @@ async fn a_completed_stream_ends_without_an_error() {
     assert!(results.iter().all(Result::is_ok));
 }
 
+/// With calls handed on whole (`normalize_response`), one cut off midway by
+/// a spent output budget is not handed on at all.
+#[tokio::test]
+async fn a_normalized_call_cut_off_by_an_incomplete_response_is_dropped() {
+    let added = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n";
+    let half = "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"a\\\":\"}\n\n";
+    let item_done = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"incomplete\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"a\\\":\"}}\n\n";
+    let incomplete = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
+    for events in [
+        vec![added, half, incomplete],
+        vec![added, half, item_done, incomplete],
+    ] {
+        let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from(events.concat()))];
+        let results: Vec<_> = create_responses_stream_responses(create_mock_response(chunks), true)
+            .collect()
+            .await;
+
+        let calls = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok()?.choices.first()?.delta.tool_calls.as_ref())
+            .count();
+        assert_eq!(calls, 0, "{results:?}");
+        let finish = results.last().unwrap().as_ref().unwrap();
+        assert_eq!(finish.choices[0].finish_reason.as_deref(), Some("length"));
+    }
+}
+
+#[tokio::test]
+async fn a_done_sentinel_after_a_failure_adds_nothing() {
+    let failed = "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"The model failed\"}}}\n\n";
+    let results = collect(&[TEXT_DELTA, failed, "data: [DONE]\n\n"]).await;
+
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results[1].is_err());
+}
+
 fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::Response {
     use http_body_util::StreamBody;
     use reqwest::Body;
