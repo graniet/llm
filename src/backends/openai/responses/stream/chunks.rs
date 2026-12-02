@@ -16,17 +16,22 @@ pub(crate) fn create_responses_stream_chunks(
 ) -> Pin<Box<dyn Stream<Item = Result<StreamChunk, LLMError>> + Send>> {
     let end = StreamEnd::default();
     let cut_off = end.clone();
-    let stream = response
-        .bytes_stream()
-        .scan(ResponsesStreamChunkParser::new(end), |parser, chunk| {
-            // The outcome is known: nothing more is read from upstream, so
-            // a broken frame or a reset after it cannot add a second ending.
-            futures::future::ready((!parser.finished).then(|| parser.handle_chunk(chunk)))
-        })
-        .flat_map(futures::stream::iter)
-        .chain(futures::stream::iter(
-            std::iter::from_fn(move || cut_off.missing().map(Err)).take(1),
-        ));
+    let upstream = Box::pin(response.bytes_stream());
+    let stream = futures::stream::unfold(
+        (ResponsesStreamChunkParser::new(end), upstream),
+        |(mut parser, mut upstream)| async move {
+            if parser.finished {
+                return None;
+            }
+            let chunk = upstream.next().await?;
+            let results = parser.handle_chunk(chunk);
+            Some((results, (parser, upstream)))
+        },
+    )
+    .flat_map(futures::stream::iter)
+    .chain(futures::stream::iter(
+        std::iter::from_fn(move || cut_off.missing().map(Err)).take(1),
+    ));
     Box::pin(stream)
 }
 

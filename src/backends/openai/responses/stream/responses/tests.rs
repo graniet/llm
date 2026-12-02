@@ -231,3 +231,30 @@ fn create_mock_response(chunks: Vec<Result<Bytes, reqwest::Error>>) -> reqwest::
 
     http_response.into()
 }
+
+#[tokio::test]
+async fn a_terminal_outcome_ends_the_stream_when_upstream_stays_open() {
+    use futures::FutureExt;
+    let frame = Ok::<_, std::io::Error>(Bytes::from_static(INCOMPLETE_WITH_USAGE.as_bytes()));
+    let body = reqwest::Body::wrap_stream(
+        futures::stream::iter([frame]).chain(futures::stream::pending()),
+    );
+    let response: reqwest::Response = http::Response::new(body).into();
+    let mut stream = create_responses_stream_responses(response, false);
+    let outcome = stream
+        .next()
+        .now_or_never()
+        .flatten()
+        .expect("expected terminal outcome");
+    let usage = stream
+        .next()
+        .now_or_never()
+        .flatten()
+        .expect("expected terminal usage");
+    assert_one_filtered_ending(&[outcome, usage]);
+    let next = stream.next().now_or_never();
+    assert!(
+        matches!(next, Some(None)),
+        "expected immediate EOF after terminal frames, got {next:?}"
+    );
+}
