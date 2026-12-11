@@ -33,6 +33,7 @@ full = [
     "cohere",
     "mistral",
     "openrouter",
+    "aimlapi",
     "huggingface",
     "bedrock",
     "vertex_ai",
@@ -49,6 +50,7 @@ azure_openai = []
 cohere = []
 mistral = []
 openrouter = []
+aimlapi = []
 huggingface = []
 bedrock = [
     "dep:aws-config",

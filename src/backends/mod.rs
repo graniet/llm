@@ -25,6 +25,9 @@ pub mod groq;
 #[cfg(feature = "openrouter")]
 pub mod openrouter;
 
+#[cfg(feature = "aimlapi")]
+pub mod aimlapi;
+
 #[cfg(feature = "azure_openai")]
 pub mod azure_openai;
 

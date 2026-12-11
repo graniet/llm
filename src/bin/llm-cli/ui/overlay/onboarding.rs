@@ -4,6 +4,7 @@ use ratatui::text::{Line, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+use crate::provider::backend_key_url;
 use crate::runtime::{OnboardingState, OnboardingStep};
 
 use super::super::theme::Theme;
@@ -74,8 +75,8 @@ fn provider_lines(state: &OnboardingState) -> Vec<Line<'static>> {
 }
 
 fn api_key_lines(state: &OnboardingState) -> Vec<Line<'static>> {
-    let name = state
-        .selected_provider()
+    let selected = state.selected_provider();
+    let name = selected
         .map(|provider| provider.name.clone())
         .unwrap_or_else(|| "provider".to_string());
     let masked = if state.api_key.is_empty() {
@@ -83,11 +84,13 @@ fn api_key_lines(state: &OnboardingState) -> Vec<Line<'static>> {
     } else {
         "*".repeat(state.api_key.len())
     };
-    vec![
-        Line::from(format!("Enter API key for {name}:")),
-        Line::from(masked),
-        Line::from("Press Enter to continue, Esc to go back."),
-    ]
+    let mut lines = vec![Line::from(format!("Enter API key for {name}:"))];
+    if let Some(url) = selected.and_then(|provider| backend_key_url(&provider.backend)) {
+        lines.push(Line::from(format!("Get a key at {url}")));
+    }
+    lines.push(Line::from(masked));
+    lines.push(Line::from("Press Enter to continue, Esc to go back."));
+    lines
 }
 
 fn preference_lines(state: &OnboardingState) -> Vec<Line<'static>> {
@@ -112,3 +115,11 @@ fn confirm_lines(state: &OnboardingState) -> Vec<Line<'static>> {
         Line::from("Press Enter to finish."),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use llm::builder::LLMBackend;
+
+    use super::*;
+    use crate::config::NavigationMode;
+    use crate::provider::ProviderI

@@ -120,6 +120,7 @@ fn backend_label(backend: &LLMBackend) -> String {
         LLMBackend::Cohere => "cohere",
         LLMBackend::Mistral => "mistral",
         LLMBackend::OpenRouter => "openrouter",
+        LLMBackend::AimlApi => "aimlapi",
         LLMBackend::HuggingFace => "huggingface",
         LLMBackend::Ollama => "ollama",
         LLMBackend::Phind => "phind",

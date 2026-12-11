@@ -72,6 +72,7 @@ fn builtin_provider_list() -> Vec<ProviderInfo> {
         provider_info("google", "Google", LLMBackend::Google),
         provider_info("mistral", "Mistral", LLMBackend::Mistral),
         provider_info("openrouter", "OpenRouter", LLMBackend::OpenRouter),
+        provider_info("aimlapi", "AI/ML API", LLMBackend::AimlApi),
         provider_info("groq", "Groq", LLMBackend::Groq),
         provider_info("xai", "xAI", LLMBackend::XAI),
         provider_info("deepseek", "DeepSeek", LLMBackend::DeepSeek),
@@ -100,6 +101,7 @@ fn provider_capabilities(backend: &LLMBackend) -> ProviderCapabilities {
         LLMBackend::OpenAI
         | LLMBackend::AzureOpenAI
         | LLMBackend::OpenRouter
+        | LLMBackend::AimlApi
         | LLMBackend::Groq
         | LLMBackend::XAI
         | LLMBackend::DeepSeek
@@ -112,5 +114,31 @@ fn provider_capabilities(backend: &LLMBackend) -> ProviderCapabilities {
         LLMBackend::Ollama => ProviderCapabilities::LOCAL_BASIC,
         LLMBackend::Phind => ProviderCapabilities::STREAM_ONLY,
         LLMBackend::ElevenLabs => ProviderCapabilities::NONE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aimlapi_is_builtin_with_full_capabilities() {
+        let registry = ProviderRegistry::from_config(&BTreeMap::new());
+        let info = registry
+            .get(&ProviderId::new("aimlapi"))
+            .expect("aimlapi registered");
+        assert_eq!(info.display_name, "AI/ML API");
+        assert_eq!(info.backend, LLMBackend::AimlApi);
+        let caps = info.capabilities;
+        assert!(caps.streaming && caps.tools && caps.tool_streaming);
+        assert!(caps.vision && caps.models_list);
+    }
+
+    #[test]
+    fn aimlapi_is_first_in_name_sorted_list() {
+        let registry = ProviderRegistry::from_config(&BTreeMap::new());
+        let mut names: Vec<_> = registry.list().map(|p| p.display_name.clone()).collect();
+        names.sort();
+        assert_eq!(names.first().map(String::as_str), Some("AI/ML API"));
     }
 }

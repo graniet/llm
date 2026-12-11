@@ -1,3 +1,4 @@
+mod aimlapi;
 mod cohere;
 mod groq;
 mod huggingface;
@@ -25,6 +26,14 @@ pub(super) fn build_openrouter(
     tool_choice: Option<ToolChoice>,
 ) -> Result<Box<dyn LLMProvider>, LLMError> {
     openrouter::build_openrouter(state, tools, tool_choice)
+}
+
+pub(super) fn build_aimlapi(
+    state: &mut BuilderState,
+    tools: Option<Vec<Tool>>,
+    tool_choice: Option<ToolChoice>,
+) -> Result<Box<dyn LLMProvider>, LLMError> {
+    aimlapi::build_aimlapi(state, tools, tool_choice)
 }
 
 pub(super) fn build_huggingface(
