@@ -5,8 +5,16 @@ use futures::stream::{Stream, StreamExt};
 
 use crate::error::LLMError;
 
+#[cfg_attr(
+    not(any(feature = "anthropic", feature = "xai", feature = "vertex_ai")),
+    allow(dead_code)
+)]
 const SSE_DELIMITER: &str = "\n\n";
 
+#[cfg_attr(
+    not(any(feature = "anthropic", feature = "xai", feature = "vertex_ai")),
+    allow(dead_code)
+)]
 pub(crate) fn create_sse_stream<F>(
     response: reqwest::Response,
     parser: F,
@@ -55,12 +63,20 @@ where
     Box::pin(stream)
 }
 
+#[cfg_attr(
+    not(any(feature = "anthropic", feature = "xai", feature = "vertex_ai")),
+    allow(dead_code)
+)]
 #[derive(Default)]
 struct SseState {
     buffer: String,
     utf8_buffer: Vec<u8>,
 }
 
+#[cfg_attr(
+    not(any(feature = "anthropic", feature = "xai", feature = "vertex_ai")),
+    allow(dead_code)
+)]
 fn handle_chunk<F>(
     state: &mut SseState,
     chunk: Result<Bytes, reqwest::Error>,
@@ -78,6 +94,10 @@ where
     state.drain_events(parser)
 }
 
+#[cfg_attr(
+    not(any(feature = "anthropic", feature = "xai", feature = "vertex_ai")),
+    allow(dead_code)
+)]
 impl SseState {
     fn push_bytes(&mut self, bytes: &[u8]) {
         self.utf8_buffer.extend_from_slice(bytes);

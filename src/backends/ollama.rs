@@ -754,7 +754,8 @@ mod stream_tests {
     use std::io::{Read, Write};
 
     /// Serves one canned HTTP response on an ephemeral local port (never a real Ollama).
-    fn serve_once(body: &'static str) -> String {
+    /// Each part is written and flushed separately, with a short pause in between.
+    fn serve_once(parts: Vec<&'static str>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -763,21 +764,18 @@ mod stream_tests {
             let _ = sock.read(&mut buf);
             let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
             sock.write_all(head.as_bytes()).unwrap();
-            sock.write_all(body.as_bytes()).unwrap();
+            for part in parts {
+                sock.write_all(part.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         });
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn chat_stream_yields_ndjson_lines_separated_by_single_newlines() {
-        // Ollama separates records with a single "\n" and ends the body with one.
-        let base_url = serve_once(concat!(
-            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
-            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n",
-            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
-        ));
+    async fn stream_results(parts: Vec<&'static str>) -> Vec<Result<String, LLMError>> {
         let llm = Ollama::new(
-            base_url,
+            serve_once(parts),
             None,
             Some("m".into()),
             None,
@@ -790,8 +788,43 @@ mod stream_tests {
             None,
         );
         let messages = [ChatMessage::user().content("hi").build()];
-        let stream = llm.chat_stream(&messages).await.unwrap();
-        let tokens: Vec<String> = stream.map(|t| t.unwrap()).collect().await;
+        llm.chat_stream(&messages).await.unwrap().collect().await
+    }
+
+    #[tokio::test]
+    async fn chat_stream_yields_ndjson_lines_separated_by_single_newlines() {
+        // Ollama separates records with a single "\n" and ends the body with one.
+        let results = stream_results(vec![concat!(
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n",
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+        )])
+        .await;
+        let tokens: Vec<String> = results.into_iter().map(|t| t.unwrap()).collect();
         assert_eq!(tokens, vec!["Hel", "lo"]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_handles_a_record_split_across_writes() {
+        let results = stream_results(vec![
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"con",
+            "tent\":\"Hello\"},\"done\":false}\n{\"model\":\"m\",\"message\":",
+            "{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+        ])
+        .await;
+        let tokens: Vec<String> = results.into_iter().map(|t| t.unwrap()).collect();
+        assert_eq!(tokens, vec!["Hello"]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_reports_an_error_line() {
+        let results = stream_results(vec![concat!(
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
+            "{\"error\":\"model runner has unexpectedly stopped\"}\n",
+        )])
+        .await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].as_ref().unwrap(), "Hel");
+        assert!(results[1].is_err(), "error line must surface as Err");
     }
 }
