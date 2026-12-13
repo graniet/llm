@@ -17,4 +17,9 @@ pub use traits::{ChatProvider, ChatResponse};
 pub use usage::{CompletionTokensDetails, PromptTokensDetails, Usage};
 
 pub(crate) use guards::ensure_no_audio;
-pub(crate) use sse::{create_sse_stream, SseLineBuffer};
+#[cfg_attr(
+    not(any(feature = "anthropic", feature = "xai", feature = "vertex_ai")),
+    allow(unused_imports)
+)]
+pub(crate) use sse::create_sse_stream;
+pub(crate) use sse::{create_ndjson_stream, SseLineBuffer};
