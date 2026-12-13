@@ -25,6 +25,36 @@ where
     Box::pin(stream)
 }
 
+/// Like [`create_sse_stream`], for providers that stream newline-delimited JSON (Ollama):
+/// records are separated by a single `\n`, never by the blank line SSE uses, so every
+/// complete line is handed to `parser` as it arrives.
+#[cfg_attr(not(feature = "ollama"), allow(dead_code))]
+pub(crate) fn create_ndjson_stream<F>(
+    response: reqwest::Response,
+    parser: F,
+) -> Pin<Box<dyn Stream<Item = Result<String, LLMError>> + Send>>
+where
+    F: Fn(&str) -> Result<Option<String>, LLMError> + Send + 'static,
+{
+    let stream = response
+        .bytes_stream()
+        .scan(SseLineBuffer::default(), move |lines, chunk| {
+            let results = match chunk {
+                Ok(bytes) => lines
+                    .push(&bytes)
+                    .into_iter()
+                    .filter(|line| !line.trim().is_empty())
+                    .filter_map(|line| parser(&line).transpose())
+                    .collect(),
+                Err(err) => vec![Err(LLMError::HttpError(err.to_string()))],
+            };
+            async move { Some(results) }
+        })
+        .flat_map(futures::stream::iter);
+
+    Box::pin(stream)
+}
+
 #[derive(Default)]
 struct SseState {
     buffer: String,

@@ -544,7 +544,7 @@ impl ChatProvider for Ollama {
 
         let resp = resp.error_for_status()?;
 
-        Ok(crate::chat::create_sse_stream(resp, parse_ollama_sse))
+        Ok(crate::chat::create_ndjson_stream(resp, parse_ollama_sse))
     }
 }
 
@@ -744,5 +744,54 @@ fn parse_ollama_sse(chunk: &str) -> Result<Option<String>, LLMError> {
         Ok(None)
     } else {
         Ok(Some(collected_content))
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::io::{Read, Write};
+
+    /// Serves one canned HTTP response on an ephemeral local port (never a real Ollama).
+    fn serve_once(body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).unwrap();
+            sock.write_all(body.as_bytes()).unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn chat_stream_yields_ndjson_lines_separated_by_single_newlines() {
+        // Ollama separates records with a single "\n" and ends the body with one.
+        let base_url = serve_once(concat!(
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n",
+            "{\"model\":\"m\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n",
+        ));
+        let llm = Ollama::new(
+            base_url,
+            None,
+            Some("m".into()),
+            None,
+            None,
+            Some(5),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let messages = [ChatMessage::user().content("hi").build()];
+        let stream = llm.chat_stream(&messages).await.unwrap();
+        let tokens: Vec<String> = stream.map(|t| t.unwrap()).collect().await;
+        assert_eq!(tokens, vec!["Hel", "lo"]);
     }
 }
