@@ -122,4 +122,43 @@ mod tests {
 
     use super::*;
     use crate::config::NavigationMode;
-    use crate::provider::ProviderI
+    use crate::provider::ProviderId;
+
+    fn state_for(name: &str, backend: LLMBackend) -> OnboardingState {
+        let provider = crate::runtime::OnboardingProvider {
+            id: ProviderId::new(name.to_lowercase()),
+            name: name.to_string(),
+            backend,
+        };
+        let mut state =
+            OnboardingState::new(vec![provider], NavigationMode::Simple, "default".into());
+        state.step = OnboardingStep::ApiKey;
+        state
+    }
+
+    fn rendered(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn api_key_step_shows_aimlapi_key_url() {
+        let state = state_for("AI/ML API", LLMBackend::AimlApi);
+        let lines = rendered(&api_key_lines(&state));
+        assert_eq!(
+            lines,
+            vec![
+                "Enter API key for AI/ML API:",
+                "Get a key at https://aimlapi.com/app/keys",
+                "<empty>",
+                "Press Enter to continue, Esc to go back.",
+            ]
+        );
+    }
+
+    #[test]
+    fn api_key_step_without_url_has_no_hint() {
+        let state = state_for("OpenAI", LLMBackend::OpenAI);
+        let lines = rendered(&api_key_lines(&state));
+        assert!(lines.iter().all(|line| !line.starts_with("Get a key at")));
+    }
+}
