@@ -35,6 +35,7 @@ pub(super) fn build_backend(
         LLMBackend::Google => google::build_google(state, tools),
         LLMBackend::Groq => openai_compatible::build_groq(state, tools, tool_choice),
         LLMBackend::OpenRouter => openai_compatible::build_openrouter(state, tools, tool_choice),
+        LLMBackend::AimlApi => openai_compatible::build_aimlapi(state, tools, tool_choice),
         LLMBackend::Cohere => openai_compatible::build_cohere(state, tools, tool_choice),
         LLMBackend::Mistral => openai_compatible::build_mistral(state, tools, tool_choice),
         LLMBackend::HuggingFace => openai_compatible::build_huggingface(state, tools, tool_choice),
