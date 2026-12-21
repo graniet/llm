@@ -1285,21 +1285,30 @@ fn create_google_sse_stream(
 ) -> std::pin::Pin<Box<dyn Stream<Item = Result<crate::chat::StreamResponse, LLMError>> + Send>> {
     let stream = response
         .bytes_stream()
-        .map(move |chunk| match chunk {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                parse_google_sse_chunk(&text)
-            }
-            Err(e) => Err(LLMError::HttpError(e.to_string())),
+        .scan(crate::chat::SseLineBuffer::default(), |lines, chunk| {
+            let results = match chunk {
+                Ok(bytes) => google_sse_responses(lines, &bytes),
+                Err(e) => vec![Err(LLMError::HttpError(e.to_string()))],
+            };
+            async move { Some(results) }
         })
-        .filter_map(|result| async move {
-            match result {
-                Ok(Some(response)) => Some(Ok(response)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            }
-        });
+        .flat_map(futures::stream::iter);
     Box::pin(stream)
+}
+
+/// Feeds one network read through the line buffer and parses every line it completes.
+///
+/// A read can end inside a line or inside a multi-byte character, so the raw
+/// bytes must not be decoded or split on their own.
+fn google_sse_responses(
+    lines: &mut crate::chat::SseLineBuffer,
+    bytes: &[u8],
+) -> Vec<Result<crate::chat::StreamResponse, LLMError>> {
+    lines
+        .push(bytes)
+        .iter()
+        .filter_map(|line| parse_google_sse_chunk(line).transpose())
+        .collect()
 }
 
 /// Parses a Google SSE chunk and converts it to StreamResponse format.
@@ -1451,5 +1460,51 @@ impl ModelsProvider for Google {
 
         let result: GoogleModelListResponse = resp.json().await?;
         Ok(Box::new(result))
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::google_sse_responses;
+    use crate::chat::SseLineBuffer;
+
+    fn streamed_text(wire: &[u8], read_size: usize) -> String {
+        let mut lines = SseLineBuffer::default();
+        let mut text = String::new();
+        for read in wire.chunks(read_size) {
+            for response in google_sse_responses(&mut lines, read) {
+                text.push_str(&response.unwrap().choices[0].delta.content.clone().unwrap());
+            }
+        }
+        text
+    }
+
+    // Gemini streams Arabic as multi-byte UTF-8; a read boundary inside a
+    // character used to turn it into U+FFFD and the split line was dropped.
+    #[test]
+    fn arabic_text_survives_reads_split_inside_characters_and_lines() {
+        let events = ["مرحبا بالعالم", " كيف حالك", "؟"];
+        let wire: String = events
+            .iter()
+            .map(|t| {
+                format!(
+                    "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{t}\"}}],\"role\":\"model\"}}}}]}}\r\n\r\n"
+                )
+            })
+            .collect();
+        for read_size in [1, 2, 3, 7, 50] {
+            assert_eq!(
+                streamed_text(wire.as_bytes(), read_size),
+                events.concat(),
+                "read_size={read_size}"
+            );
+        }
+    }
+
+    // One read may carry several events; each must be emitted.
+    #[test]
+    fn several_events_in_one_read_are_all_emitted() {
+        let wire = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}],\"role\":\"model\"}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}],\"role\":\"model\"}}]}\n\n";
+        assert_eq!(streamed_text(wire.as_bytes(), 4096), "ab");
     }
 }
